@@ -15,14 +15,18 @@ import (
 	"github.com/smacker/go-tree-sitter/javascript"
 )
 
-const version = "0ddfab153e060a9eeaded4d8669233f7c071e7e4-treesitterdd81d9e9be82-v5"
+const version = "0ddfab153e060a9eeaded4d8669233f7c071e7e4-treesitterdd81d9e9be82-v6"
 const outputLimit = 2 << 20
 
-func hasSyntaxError(source []byte) bool {
+func parse(source []byte) *sitter.Tree {
 	parser := sitter.NewParser()
 	defer parser.Close()
 	parser.SetLanguage(javascript.GetLanguage())
-	tree := parser.Parse(nil, source)
+	return parser.Parse(nil, source)
+}
+
+func hasSyntaxError(source []byte) bool {
+	tree := parse(source)
 	defer tree.Close()
 	// HasError includes missing punctuation; querying only ERROR nodes does not.
 	return tree.RootNode().HasError()
@@ -47,7 +51,11 @@ func analyze(source []byte) (output []byte, err error) {
 		}
 		maxFindings = limit
 	}
-	syntaxError := hasSyntaxError(source)
+	tree := parse(source)
+	// HasError includes missing punctuation; querying only ERROR nodes does not.
+	syntaxError := tree.RootNode().HasError()
+	extra, joined := routes(source, tree.RootNode())
+	tree.Close()
 	analyzer := jsluice.NewAnalyzer(source)
 	total, count := 0, 0
 	truncated := false
@@ -96,13 +104,40 @@ func analyze(source []byte) (output []byte, err error) {
 		count++
 	}
 	secretsTruncated := truncated
-	count = 0
+	// Calls come first, so the finding limit keeps the richest records: ours
+	// (they carry the method and body keys a bare literal lacks, and the API
+	// drops the literal they cover), then jsluice's, then every literal.
+	var calls, literals []map[string]any
+	for _, r := range extra {
+		if r.kind == "stringLiteral" {
+			literals = append(literals, r.record())
+		} else {
+			calls = append(calls, r.record())
+		}
+	}
 	for _, endpoint := range analyzer.GetURLs() {
+		// A constant only ever sent joined to a prefix is no route of its own.
+		if endpoint.Type == "stringLiteral" && joined[endpoint.URL] {
+			continue
+		}
+		if covered(extra, endpoint) {
+			continue
+		}
+		record := map[string]any{"type": "endpoint", "url": endpoint.URL, "method": endpoint.Method, "kind": endpoint.Type, "query_params": endpoint.QueryParams, "body_params": endpoint.BodyParams}
+		if endpoint.Type == "stringLiteral" {
+			literals = append(literals, record)
+		} else {
+			calls = append(calls, record)
+		}
+	}
+	endpoints := append(calls, literals...)
+	count = 0
+	for _, endpoint := range endpoints {
 		if count >= maxFindings {
 			truncated = true
 			break
 		}
-		if !emit(map[string]any{"type": "endpoint", "url": endpoint.URL, "method": endpoint.Method, "kind": endpoint.Type, "query_params": endpoint.QueryParams, "body_params": endpoint.BodyParams}) {
+		if !emit(endpoint) {
 			break
 		}
 		count++

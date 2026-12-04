@@ -24,6 +24,18 @@ Les observations identiques sont regroupées en conservant leurs preuves. Les [s
 
 Les valeurs query sont conservées par défaut, après normalisation de leur encodage. Avec `redact_query_values: true`, `?q=paris` devient `?q=REDACTED`. Les secrets détectés sont toujours masqués, indépendamment de cette option et du filtre de confiance. Les noms des paramètres restent disponibles ; les identifiants de l’autorité URL sont supprimés. La casse des chemins et les caractères réservés sont préservés. Une méthode inconnue ne devient pas automatiquement `GET` ; le défaut de `fetch` peut être reconnu.
 
+### Routes construites
+
+jsluice lit les appels et les chaînes littérales. Le worker jsluice relit le même arbre syntaxique pour ajouter, au même format :
+
+- les URL jointes à partir de constantes nommées : `fetch(og + sg.LOGIN)` avec `og = "identity/"` et `sg = { LOGIN: "api/auth/login" }` donne `identity/api/auth/login`. Seuls les noms liés à une seule chaîne, ou à un objet dont toutes les valeurs sont des chaînes, sont résolus ; un nom inconnu devient `EXPR`. Une valeur d’objet envoyée seulement derrière un préfixe n’est pas un endpoint à elle seule ;
+- la dernière valeur donnée à une variable avant l’appel, `u.replace(...)` compris : `const e = og + sg.LOGIN; fetch(e, { method: "POST" })` ;
+- la méthode et les clés du corps : `fetch(u, { method, body: JSON.stringify({ ... }) })`, `x.post(u, { ... })`, `xhr.open("PUT", u)`, `$.ajax({ url, type, data })`, `axios({ url, method, data })` ;
+- les gabarits `` `/api/x/${id}` `` et les concaténations hors appel, chaque partie inconnue valant `EXPR` ;
+- les paramètres nommés `{id}` et `<id>`, qui deviennent `EXPR`.
+
+Hors appel, une valeur doit ressembler à une route : URL HTTP(S), chemin depuis la racine, page serveur (`.php`, `.aspx`…) ou segment d’API (`api/`, `v1/`, `graphql`…), y compris sous un préfixe. Les types MIME, formats de date et morceaux d’expressions régulières sont écartés. Les chemins relatifs se résolvent avec `base_url`, la page qui exécute le script, comme pour `fetch`.
+
 Le regroupement tient compte du type, de la méthode, du chemin, des paramètres et des parties dynamiques. Une chaîne isolée est `low`, un appel réseau reconnu `medium`. Les secrets potentiels sont `medium` ; les opérations GraphQL et sous-domaines validés sont `high`. Avec les détecteurs actuels, `min_confidence: "high"` exclut donc les endpoints et secrets.
 
 ## Secrets potentiels
