@@ -4,7 +4,7 @@ import { performance } from 'node:perf_hooks';
 import { BATCH_OUTPUT_BYTES, type BatchResult, decodeBatch, encodeBatch } from './batch.js';
 
 export const JSLUICE_PROTOCOL = '3';
-export const JSLUICE_VERSION = '0ddfab153e060a9eeaded4d8669233f7c071e7e4-treesitterdd81d9e9be82-v5';
+export const JSLUICE_VERSION = '0ddfab153e060a9eeaded4d8669233f7c071e7e4-treesitterdd81d9e9be82-v6';
 export const OFFLINE_VERSION = 'webcrack2.16.0-wakaru1.12.0-trufflehog3.97.9-static4';
 export interface WorkerProfile {
   version: string;
