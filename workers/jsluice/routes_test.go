@@ -161,6 +161,10 @@ func TestRoutesTurnNamedParametersIntoPlaceholders(t *testing.T) {
 }
 
 func TestRoutesStayFastOnLargeBundles(t *testing.T) {
+	if testing.Short() {
+		// Wall-clock bounds do not hold under emulated image builds.
+		t.Skip("timing test")
+	}
 	var b strings.Builder
 	b.WriteString(`var p="identity/",r={A:"api/a"};`)
 	for i := 0; b.Len() < 2<<20; i++ {
@@ -176,5 +180,58 @@ func TestRoutesStayFastOnLargeBundles(t *testing.T) {
 	t.Logf("%d MiB in %s", b.Len()>>20, elapsed)
 	if elapsed > 20*time.Second {
 		t.Errorf("2 MiB took %s", elapsed)
+	}
+}
+
+func TestRoutesKeepCallsFirstUnderTheFindingLimit(t *testing.T) {
+	t.Setenv("JSMINER_MAX_FINDINGS", "2")
+	var b strings.Builder
+	for i := 0; i < 20; i++ {
+		b.WriteString("const a" + strings.Repeat("x", i) + " = `/static/${v}/img" + strings.Repeat("y", i) + ".png`;\n")
+	}
+	b.WriteString(`$.ajax({url: "/api/late", type: "POST"}); window.open("/late/page.php?x=1");`)
+	got := endpoints(t, b.String())
+	want(t, got, "POST /api/late", "$.ajax")
+	want(t, got, "GET /late/page.php?x=1", "window.open")
+}
+
+func TestRoutesKeepTheBareRouteBehindAnUnknownPrefix(t *testing.T) {
+	got := endpoints(t, `const R={LOGIN:"/api/auth/login"};
+	function go(){return fetch(cfg.base+R.LOGIN,{method:"POST"})}`)
+	want(t, got, "POST EXPR/api/auth/login", "fetch")
+	want(t, got, " /api/auth/login", "stringLiteral")
+}
+
+func TestRoutesLeaveParametersThatShadowAConstant(t *testing.T) {
+	got := endpoints(t, `t="/api/a";
+	function f(t){return t+"/details"}
+	const g=({t})=>fetch(t+"/x");
+	try{}catch(t){location.href=t+"/err"}`)
+	for k := range got {
+		if strings.Contains(k, "/api/a/") {
+			t.Errorf("a parameter resolved to a constant of the same name: %s", k)
+		}
+	}
+}
+
+func TestRoutesStopCopyingLongChains(t *testing.T) {
+	if testing.Short() {
+		t.Skip("timing test")
+	}
+	var b strings.Builder
+	b.WriteString(`const p="/api/";var h=p`)
+	for i := 0; i < 50000; i++ {
+		b.WriteString(`+"<div class='row'>cell</div>"`)
+	}
+	b.WriteString(";")
+	start := time.Now()
+	got := endpoints(t, b.String())
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Errorf("a 50,000-part chain took %s", elapsed)
+	}
+	for k := range got {
+		if len(k) > 64 {
+			t.Errorf("a long chain is no route: %.80s", k)
+		}
 	}
 }

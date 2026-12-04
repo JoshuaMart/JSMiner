@@ -104,11 +104,16 @@ func analyze(source []byte) (output []byte, err error) {
 		count++
 	}
 	secretsTruncated := truncated
-	// Routes jsluice cannot read come first: they carry the method and body
-	// keys a bare literal lacks, and the API drops the literal they cover.
-	endpoints := make([]map[string]any, 0, len(extra))
+	// Calls come first, so the finding limit keeps the richest records: ours
+	// (they carry the method and body keys a bare literal lacks, and the API
+	// drops the literal they cover), then jsluice's, then every literal.
+	var calls, literals []map[string]any
 	for _, r := range extra {
-		endpoints = append(endpoints, map[string]any{"type": "endpoint", "url": r.url, "method": r.method, "kind": r.kind, "query_params": r.query, "body_params": r.body})
+		if r.kind == "stringLiteral" {
+			literals = append(literals, r.record())
+		} else {
+			calls = append(calls, r.record())
+		}
 	}
 	for _, endpoint := range analyzer.GetURLs() {
 		// A constant only ever sent joined to a prefix is no route of its own.
@@ -118,8 +123,14 @@ func analyze(source []byte) (output []byte, err error) {
 		if covered(extra, endpoint) {
 			continue
 		}
-		endpoints = append(endpoints, map[string]any{"type": "endpoint", "url": endpoint.URL, "method": endpoint.Method, "kind": endpoint.Type, "query_params": endpoint.QueryParams, "body_params": endpoint.BodyParams})
+		record := map[string]any{"type": "endpoint", "url": endpoint.URL, "method": endpoint.Method, "kind": endpoint.Type, "query_params": endpoint.QueryParams, "body_params": endpoint.BodyParams}
+		if endpoint.Type == "stringLiteral" {
+			literals = append(literals, record)
+		} else {
+			calls = append(calls, record)
+		}
 	}
+	endpoints := append(calls, literals...)
 	count = 0
 	for _, endpoint := range endpoints {
 		if count >= maxFindings {

@@ -29,6 +29,10 @@ type route struct {
 	body   []string
 }
 
+func (r route) record() map[string]any {
+	return map[string]any{"type": "endpoint", "url": r.url, "method": r.method, "kind": r.kind, "query_params": r.query, "body_params": r.body}
+}
+
 // covered reports a jsluice record that one of ours repeats with as much or
 // more: same URL and call, its method if it has one, its keys.
 func covered(extra []route, e *jsluice.URL) bool {
@@ -95,9 +99,17 @@ type resolution struct {
 }
 
 func (r *resolution) add(o resolution) {
+	if len(r.text) > maxRouteBytes {
+		// Too long to be a route: stop copying a long chain.
+		return
+	}
+	// A member behind an unknown prefix may be the whole route at run time
+	// (base + "/api/x" with base ""): keep its bare literal then.
+	if !strings.Contains(r.text, placeholder) {
+		r.members = append(r.members, o.members...)
+	}
 	r.text += o.text
 	r.consts += o.consts
-	r.members = append(r.members, o.members...)
 }
 
 func expr() resolution { return resolution{text: placeholder} }
@@ -115,6 +127,9 @@ func routes(src []byte, root *sitter.Node) ([]route, map[string]bool) {
 		seen:    map[string]bool{},
 	}
 	var calls, joins, templates, literals []*sitter.Node
+	// inner holds the operands of + chains. tree-sitter finds a parent by
+	// walking down from the root, so Parent() is avoided on hot paths.
+	inner := map[uintptr]bool{}
 	// The query runs in tree-sitter; only the nodes it captures cross into Go.
 	qc := sitter.NewQueryCursor()
 	defer qc.Close()
@@ -134,8 +149,16 @@ func routes(src []byte, root *sitter.Node) ([]route, map[string]bool) {
 			case "call":
 				calls = append(calls, n)
 			case "join":
-				if !isPlus(n.Parent()) {
-					joins = append(joins, n)
+				// Matched in Go: a field condition in the query keeps a
+				// pending state per open node, quadratic on deep chains.
+				if !isPlus(n) {
+					continue
+				}
+				joins = append(joins, n)
+				for _, side := range []string{"left", "right"} {
+					if c := n.ChildByFieldName(side); c != nil {
+						inner[c.ID()] = true
+					}
 				}
 			case "template":
 				templates = append(templates, n)
@@ -148,7 +171,7 @@ func routes(src []byte, root *sitter.Node) ([]route, map[string]bool) {
 		s.call(n)
 	}
 	for _, n := range joins {
-		if s.sent[n.ID()] {
+		if inner[n.ID()] || s.sent[n.ID()] {
 			continue
 		}
 		r := s.resolve(n)
@@ -158,7 +181,7 @@ func routes(src []byte, root *sitter.Node) ([]route, map[string]bool) {
 		s.literal(r)
 	}
 	for _, n := range templates {
-		if !s.sent[n.ID()] && !isPlus(n.Parent()) {
+		if !s.sent[n.ID()] && !inner[n.ID()] {
 			s.literal(s.resolve(n))
 		}
 	}
@@ -169,7 +192,7 @@ func routes(src []byte, root *sitter.Node) ([]route, map[string]bool) {
 			continue
 		}
 		text := jsluice.DecodeString(string(raw))
-		if s.used[text] || !rePlaceholder.MatchString(text) || isPlus(n.Parent()) {
+		if s.used[text] || !rePlaceholder.MatchString(text) || inner[n.ID()] {
 			continue
 		}
 		s.literal(resolution{text: text})
@@ -182,7 +205,7 @@ var routeQuery = func() *sitter.Query {
 (variable_declarator) @declarator
 (assignment_expression) @assignment
 (call_expression) @call
-(binary_expression operator: "+") @join
+(binary_expression) @join
 (template_string) @template
 (string) @string`), javascript.GetLanguage())
 	if err != nil {
@@ -297,24 +320,30 @@ func (s *routeScanner) resolve(n *sitter.Node) resolution {
 	case "binary_expression":
 		if isPlus(n) {
 			r := s.resolve(n.ChildByFieldName("left"))
+			if len(r.text) > maxRouteBytes {
+				return r
+			}
 			r.add(s.resolve(n.ChildByFieldName("right")))
 			return r
 		}
 	case "identifier":
-		if v, ok := s.strs[n.Content(s.src)]; ok {
+		name := n.Content(s.src)
+		if v, ok := s.strs[name]; ok && !s.shadowed(n, name) {
 			return resolution{text: v, consts: 1}
 		}
 	case "member_expression":
 		obj, prop := n.ChildByFieldName("object"), n.ChildByFieldName("property")
 		if obj != nil && prop != nil && obj.Type() == "identifier" {
-			if v, ok := s.objs[obj.Content(s.src)][prop.Content(s.src)]; ok {
+			name := obj.Content(s.src)
+			if v, ok := s.objs[name][prop.Content(s.src)]; ok && !s.shadowed(n, name) {
 				return resolution{text: v, consts: 1, members: []string{v}}
 			}
 		}
 	case "subscript_expression":
 		obj, idx := n.ChildByFieldName("object"), n.ChildByFieldName("index")
 		if obj != nil && idx != nil && obj.Type() == "identifier" && idx.Type() == "string" {
-			if v, ok := s.objs[obj.Content(s.src)][jsluice.DecodeString(idx.Content(s.src))]; ok {
+			name := obj.Content(s.src)
+			if v, ok := s.objs[name][jsluice.DecodeString(idx.Content(s.src))]; ok && !s.shadowed(n, name) {
 				return resolution{text: v, consts: 1, members: []string{v}}
 			}
 		}
@@ -327,6 +356,57 @@ func (s *routeScanner) resolve(n *sitter.Node) resolution {
 	return expr()
 }
 
+// shadowed reports a name that a parameter of an enclosing function, or a
+// catch clause, binds: there it is not the bundle's constant. Minified
+// bundles reuse one-letter names in every scope.
+func (s *routeScanner) shadowed(n *sitter.Node, name string) bool {
+	for p, depth := n.Parent(), 0; p != nil && depth < 256; p, depth = p.Parent(), depth+1 {
+		var params *sitter.Node
+		switch p.Type() {
+		case "function_declaration", "function", "function_expression", "arrow_function", "generator_function", "generator_function_declaration", "method_definition":
+			params = p.ChildByFieldName("parameters")
+			if params == nil {
+				params = p.ChildByFieldName("parameter")
+			}
+		case "catch_clause":
+			params = p.ChildByFieldName("parameter")
+		default:
+			continue
+		}
+		if params != nil && s.binds(params, name, 0) {
+			return true
+		}
+	}
+	return false
+}
+
+// binds reports a parameter list or pattern that declares name.
+func (s *routeScanner) binds(n *sitter.Node, name string, depth int) bool {
+	switch n.Type() {
+	case "identifier", "shorthand_property_identifier_pattern":
+		return n.Content(s.src) == name
+	case "assignment_pattern", "object_assignment_pattern":
+		if l := n.ChildByFieldName("left"); l != nil {
+			return s.binds(l, name, depth+1)
+		}
+		return false
+	case "pair_pattern":
+		if v := n.ChildByFieldName("value"); v != nil {
+			return s.binds(v, name, depth+1)
+		}
+		return false
+	}
+	if depth > 8 {
+		return false
+	}
+	for i := 0; i < int(n.NamedChildCount()); i++ {
+		if s.binds(n.NamedChild(i), name, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
 // template reads a template literal; each ${...} is resolved like a + part.
 func (s *routeScanner) template(n *sitter.Node) resolution {
 	var r resolution
@@ -336,6 +416,9 @@ func (s *routeScanner) template(n *sitter.Node) resolution {
 		c := n.NamedChild(i)
 		switch c.Type() {
 		case "template_substitution":
+			if len(r.text) > maxRouteBytes {
+				return r
+			}
 			r.text += string(s.src[pos:c.StartByte()])
 			if c.NamedChildCount() == 1 {
 				r.add(s.resolve(c.NamedChild(0)))
